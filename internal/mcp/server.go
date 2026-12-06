@@ -133,6 +133,7 @@ func (s *server) searchConfig() engines.SearchConfig {
 		ProwlarrCfg:  c.Prowlarr,
 		Language:     c.Language,
 		MovieWeights: c.QualityScoringConfig.MovieWeights(),
+		Protection:   c.MediaProtection,
 		TVWeights:    c.QualityScoringConfig.TVWeights(),
 		Blacklist:    s.deps.Blacklist,
 		Logger:       s.deps.Logger,

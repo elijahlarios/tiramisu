@@ -219,3 +219,10 @@ Environment="GOGC=100"
 ```
 
 `GOMEMLIMIT=2200MiB` leaves headroom for OS and Samba on a 4 GB Pi 4.
+
+## Optional media protection
+
+The `media_protection` block adds configurable release validation, separate movie,
+episode and pack sizes, descriptive-audio preference, and audit/replace modes for
+the existing reaper. All new checks are off when omitted. See
+[Media protection](media-protection.md) for configuration, compatibility and limits.

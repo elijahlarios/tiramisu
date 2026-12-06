@@ -10,6 +10,7 @@ type ConfigProwlarr struct {
 
 // ProwlarrResult mirrors a single item from the Prowlarr /api/v1/search response.
 type ProwlarrResult struct {
+	IMDBID      int    `json:"imdbId"`
 	Guid        string `json:"guid"`
 	Title       string `json:"title"`
 	Size        int64  `json:"size"`
@@ -27,10 +28,12 @@ type ProwlarrResult struct {
 
 // Stream represents a Stremio/Torrentio stream entry returned by FetchTorrents.
 type Stream struct {
-	Name     string  `json:"name"`
-	Title    string  `json:"title"`
-	InfoHash string  `json:"infoHash"`
-	SizeGB   float64 `json:"-"` // Raw size from Prowlarr API (not title parsing)
+	SizeIsFile bool    `json:"-"` // Torrentio reports the selected file, Prowlarr the whole torrent.
+	IMDBID     string  `json:"imdb_id,omitempty"`
+	Name       string  `json:"name"`
+	Title      string  `json:"title"`
+	InfoHash   string  `json:"infoHash"`
+	SizeGB     float64 `json:"-"` // Raw size from Prowlarr API (not title parsing)
 	// DownloadURL is the indexer's link to the release, kept so the one release a sync
 	// picks can have its .torrent fetched (trackers, metadata). Empty for Torrentio.
 	DownloadURL   string        `json:"-"`

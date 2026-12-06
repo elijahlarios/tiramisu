@@ -462,10 +462,15 @@ func (c *Client) mapToStremioFormat(results []ProwlarrResult) []Stream {
 // toStream builds the Stream a result maps to. Everything except InfoHash is known
 // before resolution, which is what lets a caller gate on it first.
 func (c *Client) toStream(res ProwlarrResult) Stream {
+	imdb := ""
+	if res.IMDBID > 0 {
+		imdb = fmt.Sprintf("tt%07d", res.IMDBID)
+	}
 	resTag := resolveResolution(res.Quality.Quality.Resolution, res.Title)
 	sizeGB := float64(res.Size) / (1024 * 1024 * 1024)
 	return Stream{
-		Name: fmt.Sprintf("Torrentio\n%s", resTag),
+		IMDBID: imdb,
+		Name:   fmt.Sprintf("Torrentio\n%s", resTag),
 		Title: fmt.Sprintf("%s\n👤 %d ⬇️ %d\n💾 %.2fGB",
 			res.Title, res.Seeders, res.Leechers, sizeGB),
 		InfoHash:      res.InfoHash,

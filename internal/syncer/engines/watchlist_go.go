@@ -24,11 +24,13 @@ import (
 	"tiramisu/internal/config"
 	"tiramisu/internal/library"
 	"tiramisu/internal/metadb"
+	"tiramisu/internal/protection"
 	"tiramisu/internal/prowlarr"
 )
 
 // WatchlistGoEngine is the pure Go implementation of watchlist sync.
 type WatchlistGoEngine struct {
+	protection protection.Config
 	gostorm    *GoStormClient
 	tmdb       *tmdb.Client
 	torrentio  *torrentio.Client
@@ -60,6 +62,7 @@ type WatchlistConfig struct {
 	Release         ReleaseFunc
 	GoStormURL      string
 	Torrents        Backend // the engine (stub URLs still use GoStormURL)
+	Protection      protection.Config
 	TMDBAPIKey      string
 	TorrentioURL    string
 	PlexURL         string
@@ -100,6 +103,7 @@ func NewWatchlistGoEngine(cfg WatchlistConfig) *WatchlistGoEngine {
 		db:         cfg.DB,
 		audioReg:   cfg.AudioRegistry,
 		release:    cfg.Release,
+		protection: cfg.Protection,
 
 		weights:       cfg.Weights,
 		preferredLang: CompileLanguageRegex(cfg.Language.PreferredTerms, cfg.Language.PreferredFlags),
@@ -177,6 +181,12 @@ func (e *WatchlistGoEngine) Run(ctx context.Context) error {
 			continue
 		}
 
+		want, err := e.protection.MovieIdentity(ctx, e.tmdb, item.IMDBID, item.Title, year)
+		if err != nil {
+			e.logger.Printf("[Protection] %s: %v", item.IMDBID, err)
+			skipped++
+			continue
+		}
 		mkvCreated := false
 		tried := make(map[string]bool, len(candidates))
 		for _, candidate := range candidates {
@@ -202,6 +212,11 @@ func (e *WatchlistGoEngine) Run(ctx context.Context) error {
 				continue
 			}
 
+			if err := library.CheckTorrentFiles(e.protection, torrentInfo, false); err != nil {
+				e.logger.Printf("[Protection] %s: %v", hash, err)
+				_, _ = e.dropTorrent(ctx, hash)
+				continue
+			}
 			isBDMV := false
 			for _, f := range torrentInfo.FileStats {
 				if strings.Contains(strings.ToUpper(f.Path), "BDMV") {
@@ -221,6 +236,13 @@ func (e *WatchlistGoEngine) Run(ctx context.Context) error {
 					if bestFile == nil || f.Length > bestFile.Length {
 						bestFile = f
 					}
+				}
+			}
+			if bestFile != nil {
+				if err := library.CheckVideoFile(e.protection, *bestFile, want); err != nil {
+					e.logger.Printf("[Protection] %s: %v", hash, err)
+					_, _ = e.dropTorrent(ctx, hash)
+					continue
 				}
 			}
 			if bestFile == nil {
@@ -423,7 +445,16 @@ func (e *WatchlistGoEngine) isAlreadyPresent(item WatchlistItem, imdbSet map[str
 	return titleIndex[norm] != ""
 }
 
-func (e *WatchlistGoEngine) getStreams(ctx context.Context, imdbID, title string, year int) ([]prowlarr.Stream, error) {
+func (e *WatchlistGoEngine) getStreams(ctx context.Context, imdbID, title string, year int) (result []prowlarr.Stream, resultErr error) {
+	want, err := e.protection.MovieIdentity(ctx, e.tmdb, imdbID, title, year)
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		if resultErr == nil {
+			result = filterIdentity(e.protection, result, want, e.logger)
+		}
+	}()
 	var streams []prowlarr.Stream
 	if e.prowlarr != nil {
 		// Hashes are resolved for the release the loop picks, not for every candidate.
@@ -431,6 +462,7 @@ func (e *WatchlistGoEngine) getStreams(ctx context.Context, imdbID, title string
 		if err != nil {
 			e.logger.Printf("Prowlarr search failed for %s: %v", title, err)
 		}
+		ps = filterIdentity(e.protection, ps, want, e.logger)
 		for _, s := range ps {
 			if s.InfoHash != "" {
 				return ps, nil
@@ -451,9 +483,11 @@ func (e *WatchlistGoEngine) getStreams(ctx context.Context, imdbID, title string
 
 	for _, s := range tioStreams {
 		streams = append(streams, prowlarr.Stream{
-			Name:     s.Name,
-			Title:    s.Title,
-			InfoHash: s.InfoHash,
+			Name:       s.Name,
+			Title:      s.Title,
+			InfoHash:   s.InfoHash,
+			SizeIsFile: true,
+			SizeGB:     float64(s.Size) / (1 << 30),
 		})
 	}
 
@@ -517,7 +551,11 @@ func (e *WatchlistGoEngine) pickBestStream(streams []prowlarr.Stream) []prowlarr
 		gb := extractGB(title)
 		is4K := re4K.MatchString(title)
 
-		if is4K {
+		if e.protection.MovieSize != nil {
+			if !e.protection.MovieSize.Allows(s.SizeGB, false) {
+				continue
+			}
+		} else if is4K {
 			if gb != 0 && (gb < float64(e.weights.Min4KGB) || gb > float64(e.weights.Max4KGB)) {
 				continue
 			}
@@ -537,6 +575,9 @@ func (e *WatchlistGoEngine) pickBestStream(streams []prowlarr.Stream) []prowlarr
 
 	// Same rule as the movie engine: score first, 4K only as tie-break.
 	sort.SliceStable(candidates, func(i, j int) bool {
+		if a, b := e.protection.AudioRank(candidates[i].stream.Title), e.protection.AudioRank(candidates[j].stream.Title); a != b {
+			return a > b
+		}
 		if candidates[i].score != candidates[j].score {
 			return candidates[i].score > candidates[j].score
 		}

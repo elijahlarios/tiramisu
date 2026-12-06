@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"tiramisu/internal/protection"
 	"tiramisu/internal/prowlarr"
 )
 
@@ -388,6 +389,7 @@ type Config struct {
 
 	// --- Quality Scoring ---
 	QualityScoringConfig QualityScoringConfig `json:"quality_scoring"`
+	MediaProtection      protection.Config    `json:"media_protection"`
 
 	// --- Language Matching ---
 	Language LanguageConfig `json:"language"`

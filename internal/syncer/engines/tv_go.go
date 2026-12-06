@@ -24,11 +24,14 @@ import (
 	"tiramisu/internal/config"
 	"tiramisu/internal/library"
 	"tiramisu/internal/metadb"
+	"tiramisu/internal/protection"
 	"tiramisu/internal/prowlarr"
 )
 
 // TVGoEngine is the pure Go implementation of TV sync.
 type TVGoEngine struct {
+	protection protection.Config
+
 	gostorm   *GoStormClient
 	tmdb      *tmdb.Client
 	torrentio *torrentio.Client
@@ -117,6 +120,7 @@ type TVSyncStats struct {
 type TVEngineConfig struct {
 	GoStormURL      string
 	Torrents        Backend // the engine (stub URLs still use GoStormURL)
+	Protection      protection.Config
 	TMDBAPIKey      string
 	TorrentioURL    string
 	PlexURL         string
@@ -211,6 +215,7 @@ func NewTVGoEngine(cfg TVEngineConfig, db *metadb.DB) *TVGoEngine {
 		reITA:            CompileLanguageRegex(cfg.Language.PreferredTerms, cfg.Language.PreferredFlags),
 		reExclLang:       CompileLanguageRegex(ExcludedTitleTerms(cfg.Language.ExcludedFlags), cfg.Language.ExcludedFlags),
 		exclLanguages:    ExcludedLanguageSet(cfg.Language.ExcludedFlags),
+		protection:       cfg.Protection,
 		weights:          cfg.Weights,
 		tmdbLangs:        TMDBEpisodeLanguages(cfg.Language.PreferredFlags),
 	}
@@ -764,7 +769,7 @@ func (e *TVGoEngine) processShow(ctx context.Context, show tmdb.TVShow, seasons 
 	}
 
 	sort.SliceStable(streams, func(i, j int) bool {
-		return streams[i].Priority > streams[j].Priority
+		return e.preferTV(streams[i], streams[j])
 	})
 
 	created := 0
@@ -912,6 +917,13 @@ type seasonSearch struct {
 // reaper needs the seasons a dead release actually covers, which for an old pack are
 // nowhere near the end of the show.
 func (e *TVGoEngine) getStreams(ctx context.Context, imdbID string, tmdbID int, showName string, details *tmdb.TVDetail, seasons ...int) ([]TVStream, map[int]seasonSearch) {
+	if e.protection.StrictIdentity {
+		canonical, err := e.tmdb.TVExternalIDs(ctx, tmdbID)
+		if err != nil || canonical == "" || canonical != imdbID {
+			e.logger.Printf("[Protection] show IMDb identity could not be verified")
+			return nil, map[int]seasonSearch{}
+		}
+	}
 	numSeasons := details.NumberOfSeasons
 	if numSeasons == 0 {
 		numSeasons = 5
@@ -1001,13 +1013,18 @@ func (e *TVGoEngine) getStreams(ctx context.Context, imdbID string, tmdbID int, 
 	// when every hash was resolved up front. Links that failed are dropped, as they were
 	// then, so processShow does not fetch them again.
 	covered := make(map[int]bool)
-	classified := e.classifyAndFilter(allStreams, startSeason, endSeason, airedSeasonEps)
+	titles := []string{showName}
+	if e.protection.StrictIdentity {
+		titles = e.showKnownTitles(ctx, tmdbID, details)
+	}
+	want := protection.Identity{Titles: titles, Year: protection.Year(details.FirstAirDate), IMDB: imdbID, TV: true}
+	classified := e.classifyAndFilter(filterIdentity(e.protection, allStreams, want, e.logger), startSeason, endSeason, airedSeasonEps)
 	for _, c := range classified {
 		if c.Hash != "" {
 			covered[c.Season] = true
 		}
 	}
-	sort.SliceStable(classified, func(i, j int) bool { return classified[i].Priority > classified[j].Priority })
+	sort.SliceStable(classified, func(i, j int) bool { return e.preferTV(classified[i], classified[j]) })
 	coverTries := make(map[int]int)
 	failedLinks := make(map[string]bool)
 	for _, c := range classified {
@@ -1099,9 +1116,11 @@ func (e *TVGoEngine) getStreams(ctx context.Context, imdbID string, tmdbID int, 
 					if h != "" && !seenHashes[h] {
 						seenHashes[h] = true
 						allStreams = append(allStreams, prowlarr.Stream{
-							Name:     s.Name,
-							Title:    s.Title,
-							InfoHash: s.InfoHash,
+							Name:       s.Name,
+							Title:      s.Title,
+							InfoHash:   s.InfoHash,
+							SizeIsFile: true,
+							SizeGB:     float64(s.Size) / (1 << 30),
 						})
 					}
 				}
@@ -1119,7 +1138,41 @@ func (e *TVGoEngine) getStreams(ctx context.Context, imdbID string, tmdbID int, 
 		e.logger.Printf("    Torrentio fallback for S%v: %d streams total from %d eps in %v", missing, len(allStreams), epsFetched, time.Since(tt).Round(time.Millisecond))
 	}
 
-	return e.classifyAndFilter(allStreams, startSeason, endSeason, airedSeasonEps), seasonComplete
+	result := e.classifyAndFilter(filterIdentity(e.protection, allStreams, want, e.logger), startSeason, endSeason, airedSeasonEps)
+	if e.protection.AvailabilityEnabled() {
+		kept := result[:0]
+		dates := map[int]map[int]bool{}
+		failed := map[int]bool{}
+		for _, c := range result {
+			if dates[c.Season] == nil && !failed[c.Season] {
+				aired, err := e.protection.AiredEpisodes(ctx, e.tmdb, imdbID, c.Season)
+				if err != nil {
+					failed[c.Season] = true
+					seasonComplete[c.Season] = seasonSearch{}
+				} else {
+					dates[c.Season] = aired
+				}
+			}
+			if failed[c.Season] {
+				continue
+			}
+			if c.IsFullpack {
+				// Pack contents are checked individually after metadata arrives.
+				anyAired := false
+				for _, aired := range dates[c.Season] {
+					anyAired = anyAired || aired
+				}
+				if !anyAired {
+					continue
+				}
+			} else if !dates[c.Season][c.EpisodeNum] {
+				continue
+			}
+			kept = append(kept, c)
+		}
+		result = kept
+	}
+	return result, seasonComplete
 }
 
 // classifyAndFilter runs classifyStream on each raw stream and keeps only those matching the
@@ -1210,6 +1263,13 @@ func (e *TVGoEngine) classifyStream(s prowlarr.Stream) *TVStream {
 		isPartialPack = reTVRange.MatchString(strings.Split(title, "\n")[0])
 	}
 
+	size := e.protection.EpisodeSize
+	if isFullpack && !s.SizeIsFile {
+		size = e.protection.SeasonPackSize
+	}
+	if !size.Allows(s.SizeGB, false) {
+		return nil
+	}
 	priorityBonus := 0
 	if isFullpack {
 		if isPartialPack {
@@ -1392,10 +1452,15 @@ func (e *TVGoEngine) processFullpack(ctx context.Context, showName, showIMDB str
 		return 0
 	}
 
+	if err := library.CheckTorrentFiles(e.protection, info, true); err != nil {
+		e.logger.Printf("[Protection] %s: %v", hash, err)
+		_, _ = e.dropTorrent(ctx, hash)
+		return 0
+	}
 	var videoFiles []FileStat
 	for _, f := range info.FileStats {
 		if e.isVideoFile(f.Path) {
-			if f.Length >= e.minEpisodeSize(stream.Title) && f.Length <= tvMaxEpisodeSize && !isSample(f.Path) {
+			if e.episodeSizeOK(f.Length, stream.Title, true) && !isSample(f.Path) {
 				videoFiles = append(videoFiles, f)
 			}
 		}
@@ -1406,6 +1471,22 @@ func (e *TVGoEngine) processFullpack(ctx context.Context, showName, showIMDB str
 		return 0
 	}
 
+	var episodes [][2]int
+	for _, f := range videoFiles {
+		sn, ep := library.ParseSeasonEpisode(f.Path)
+		want := protection.Identity{Titles: knownTitles, Year: protection.Year(firstAirDate), IMDB: showIMDB, TV: true, Season: sn, Episode: ep}
+		if err := library.CheckVideoFile(e.protection, f, want); err != nil {
+			e.logger.Printf("[Protection] %s: %v", hash, err)
+			_, _ = e.dropTorrent(ctx, hash)
+			return 0
+		}
+		episodes = append(episodes, [2]int{sn, ep})
+	}
+	if err := library.CheckEpisodeAvailability(ctx, e.protection, e.tmdb, showIMDB, episodes); err != nil {
+		e.logger.Printf("[Protection] %s: %v", hash, err)
+		_, _ = e.dropTorrent(ctx, hash)
+		return 0
+	}
 	if !e.contentsBelongToShow(videoFiles, knownTitles, showName, stream.Title) {
 		_, _ = e.dropTorrent(ctx, hash)
 		return 0
@@ -1511,10 +1592,15 @@ func (e *TVGoEngine) processSingle(ctx context.Context, showName, showIMDB strin
 		return 0, true
 	}
 
+	if err := library.CheckTorrentFiles(e.protection, info, false); err != nil {
+		e.logger.Printf("[Protection] %s: %v", hash, err)
+		_, _ = e.dropTorrent(ctx, hash)
+		return 0, true
+	}
 	var bestFile *FileStat
 	for i := range info.FileStats {
 		f := &info.FileStats[i]
-		if e.isVideoFile(f.Path) && f.Length >= e.minEpisodeSize(title) && !isSample(f.Path) {
+		if e.isVideoFile(f.Path) && e.episodeSizeOK(f.Length, title, false) && !isSample(f.Path) {
 			if bestFile == nil || f.Length > bestFile.Length {
 				cp := *f
 				bestFile = &cp
@@ -1526,6 +1612,17 @@ func (e *TVGoEngine) processSingle(ctx context.Context, showName, showIMDB strin
 		return 0, true
 	}
 
+	want := protection.Identity{Titles: knownTitles, Year: protection.Year(firstAirDate), IMDB: showIMDB, TV: true, Season: season, Episode: episode}
+	if err := library.CheckVideoFile(e.protection, *bestFile, want); err != nil {
+		e.logger.Printf("[Protection] %s: %v", hash, err)
+		_, _ = e.dropTorrent(ctx, hash)
+		return 0, true
+	}
+	if err := library.CheckEpisodeAvailability(ctx, e.protection, e.tmdb, showIMDB, [][2]int{{season, episode}}); err != nil {
+		e.logger.Printf("[Protection] %s: %v", hash, err)
+		_, _ = e.dropTorrent(ctx, hash)
+		return 0, true
+	}
 	if !e.contentsBelongToShow([]FileStat{*bestFile}, knownTitles, showName, title) {
 		_, _ = e.dropTorrent(ctx, hash)
 		return 0, true

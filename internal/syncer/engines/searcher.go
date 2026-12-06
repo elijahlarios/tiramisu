@@ -19,6 +19,7 @@ import (
 	"tiramisu/internal/catalog/torrentio"
 	"tiramisu/internal/config"
 	"tiramisu/internal/library"
+	"tiramisu/internal/protection"
 	"tiramisu/internal/prowlarr"
 )
 
@@ -43,6 +44,7 @@ func newProwlarrClient(cfg prowlarr.ConfigProwlarr) *prowlarr.Client {
 
 // SearchConfig is what a searcher reads: no directories, no DB, no caches.
 type SearchConfig struct {
+	Protection   protection.Config
 	TMDBAPIKey   string
 	TorrentioURL string
 	ProwlarrCfg  prowlarr.ConfigProwlarr
@@ -177,12 +179,14 @@ type MovieSearcher struct{ engine *MovieGoEngine }
 func NewMovieSearcher(cfg SearchConfig) *MovieSearcher {
 	e := &MovieGoEngine{
 		torrentio:     torrentio.NewClient(cfg.TorrentioURL, torrentioOptions),
+		tmdb:          tmdb.NewClient(cfg.TMDBAPIKey),
 		prowlarr:      newProwlarrClient(cfg.ProwlarrCfg),
 		limiter:       rate.NewLimiter(rate.Every(250*time.Millisecond), 1),
 		logger:        searchLogger(cfg),
 		reITA:         CompileLanguageRegex(cfg.Language.PreferredTerms, cfg.Language.PreferredFlags),
 		reExclLang:    CompileLanguageRegex(ExcludedTitleTerms(cfg.Language.ExcludedFlags), cfg.Language.ExcludedFlags),
 		exclLanguages: ExcludedLanguageSet(cfg.Language.ExcludedFlags),
+		protection:    cfg.Protection,
 		weights:       cfg.MovieWeights,
 	}
 	e.blacklistStore = cfg.Blacklist
@@ -223,6 +227,7 @@ func NewShowSearcher(cfg SearchConfig) *ShowSearcher {
 		reITA:         CompileLanguageRegex(cfg.Language.PreferredTerms, cfg.Language.PreferredFlags),
 		reExclLang:    CompileLanguageRegex(ExcludedTitleTerms(cfg.Language.ExcludedFlags), cfg.Language.ExcludedFlags),
 		exclLanguages: ExcludedLanguageSet(cfg.Language.ExcludedFlags),
+		protection:    cfg.Protection,
 		weights:       cfg.TVWeights,
 		tmdbLangs:     TMDBEpisodeLanguages(cfg.Language.PreferredFlags),
 	}
@@ -250,7 +255,7 @@ func (s *ShowSearcher) Search(ctx context.Context, imdb string, tmdbID int, seas
 		name = details.OriginalName
 	}
 	streams, searched := s.engine.getStreams(ctx, imdb, tmdbID, name, details, seasons...)
-	sort.SliceStable(streams, func(i, j int) bool { return streams[i].Priority > streams[j].Priority })
+	sort.SliceStable(streams, func(i, j int) bool { return s.engine.preferTV(streams[i], streams[j]) })
 
 	out := SearchResult{
 		Candidates: []Candidate{}, Seasons: map[int]SeasonStatus{}, Complete: len(searched) > 0,

@@ -23,11 +23,14 @@ import (
 	"tiramisu/internal/config"
 	"tiramisu/internal/library"
 	"tiramisu/internal/metadb"
+	"tiramisu/internal/protection"
 	"tiramisu/internal/prowlarr"
 )
 
 // MovieGoEngine is the pure Go implementation of movie sync.
 type MovieGoEngine struct {
+	protection protection.Config
+
 	gostorm   *GoStormClient
 	tmdb      *tmdb.Client
 	torrentio *torrentio.Client
@@ -93,6 +96,7 @@ type BlacklistData struct {
 type MovieEngineConfig struct {
 	GoStormURL      string
 	Torrents        Backend // the engine (stub URLs still use GoStormURL)
+	Protection      protection.Config
 	TMDBAPIKey      string
 	TorrentioURL    string
 	PlexURL         string
@@ -191,6 +195,7 @@ func NewMovieGoEngine(cfg MovieEngineConfig) *MovieGoEngine {
 		reITA:         CompileLanguageRegex(cfg.Language.PreferredTerms, cfg.Language.PreferredFlags),
 		reExclLang:    CompileLanguageRegex(ExcludedTitleTerms(cfg.Language.ExcludedFlags), cfg.Language.ExcludedFlags),
 		exclLanguages: ExcludedLanguageSet(cfg.Language.ExcludedFlags),
+		protection:    cfg.Protection,
 
 		weights: cfg.Weights,
 	}
@@ -254,10 +259,11 @@ func (e *MovieGoEngine) flagDeadTitles(existingIndex map[string]movieFile) {
 	// since been replaced.
 	e.deadTitles = make(map[string]bool)
 
-	if e.db == nil {
+	if e.db == nil || e.protection.Queue.Off() {
 		return
 	}
-	dead, err := e.db.MetadataFailuresOver(deadReleaseFailures, deadReleaseSpan)
+	failures, span := e.protection.Queue.Thresholds()
+	dead, err := e.db.MetadataFailuresOver(failures, span)
 	if err != nil {
 		e.logger.Printf("[MovieSync] WARNING: could not read metadata failures: %v", err)
 		return
@@ -271,6 +277,10 @@ func (e *MovieGoEngine) flagDeadTitles(existingIndex map[string]movieFile) {
 	}
 	for imdbID, mf := range existingIndex {
 		if mf.hash == "" || !deadSet[strings.ToLower(mf.hash)] {
+			continue
+		}
+		if e.protection.Queue.Audit() {
+			e.logger.Printf("[Protection] audit: dead release %s for %s; kept", mf.hash, imdbID)
 			continue
 		}
 		e.deadTitles[imdbID] = true
@@ -289,7 +299,7 @@ func (e *MovieGoEngine) flagDeadTitles(existingIndex map[string]movieFile) {
 // established there is nothing live to replace it with. A search that failed to
 // complete never gets here: it says nothing about the title.
 func (e *MovieGoEngine) dropDeadStub(ctx context.Context, imdbID string, existing movieFile, conclusive, rawSeen bool) bool {
-	if !e.deadTitles[imdbID] || existing.path == "" {
+	if e.protection.Queue.KeepUnreplaced() || !e.deadTitles[imdbID] || existing.path == "" {
 		return false
 	}
 	// Only a run that actually reached the swarm may condemn a title. An aborted
@@ -675,7 +685,7 @@ func (e *MovieGoEngine) evaluateTitle(ctx context.Context, imdbID, title, releas
 	// Try candidates
 	for _, c := range candidates {
 		if existingPath != "" {
-			blocked, dropDead := candidateBlocked(e.deadTitles[imdbID], c.QualityScore, existingScore)
+			blocked, dropDead := e.movieCandidateBlocked(e.deadTitles[imdbID], c.QualityScore, existingScore)
 			if dropDead {
 				// The stub cannot play, but the bar still applies: no candidate clears
 				// it, so the post-loop drop removes the title instead of downgrading it.
@@ -683,6 +693,9 @@ func (e *MovieGoEngine) evaluateTitle(ctx context.Context, imdbID, title, releas
 			}
 			if blocked {
 				e.setCache(e.recheckCache, imdbID, CacheEntry{Title: title, Reason: "no_better_stream", TS: time.Now().Unix()})
+				if e.protection.AudioPreference == "standard" || e.protection.AudioPreference == "descriptive" {
+					continue
+				}
 				return false
 			}
 		}
@@ -731,6 +744,12 @@ func (e *MovieGoEngine) evaluateTitle(ctx context.Context, imdbID, title, releas
 			continue
 		}
 
+		if err := library.CheckTorrentFiles(e.protection, info, false); err != nil {
+			e.logger.Printf("[Protection] %s: %v", hash, err)
+			e.setCache(e.noMKVCache, hash, CacheEntry{Reason: err.Error(), TS: time.Now().Unix()})
+			_, _ = e.dropTorrent(ctx, hash)
+			continue
+		}
 		videoFiles := e.filterVideoFiles(info.FileStats, c.Is4K)
 		if len(videoFiles) == 0 {
 			e.setCache(e.noMKVCache, hash, CacheEntry{Reason: "no_valid_files", TS: time.Now().Unix()})
@@ -743,6 +762,13 @@ func (e *MovieGoEngine) evaluateTitle(ctx context.Context, imdbID, title, releas
 			return videoFiles[i].Length > videoFiles[j].Length
 		})
 		bestFile := videoFiles[0]
+		want := c.Identity
+		if err := library.CheckVideoFile(e.protection, bestFile, want); err != nil {
+			e.logger.Printf("[Protection] %s: %v", hash, err)
+			e.setCache(e.noMKVCache, hash, CacheEntry{Reason: err.Error(), TS: time.Now().Unix()})
+			_, _ = e.dropTorrent(ctx, hash)
+			continue
+		}
 
 		filename := e.buildMovieFilename(title, releaseDate, c)
 		mkvPath := filepath.Join(e.moviesDir, filename)
@@ -786,6 +812,7 @@ func (e *MovieGoEngine) evaluateTitle(ctx context.Context, imdbID, title, releas
 }
 
 type MovieStream struct {
+	Identity     protection.Identity
 	Title        string
 	Hash         string
 	Is4K         bool
@@ -813,6 +840,10 @@ type streamSearch struct {
 }
 
 func (e *MovieGoEngine) getMovieStreams(ctx context.Context, imdbID, title string, year int) ([]MovieStream, streamSearch, error) {
+	want, err := e.protection.MovieIdentity(ctx, e.tmdb, imdbID, title, year)
+	if err != nil {
+		return nil, streamSearch{}, err
+	}
 	var streams []prowlarr.Stream
 	prowlarrOK, torrentioOK := false, false
 	rawBy := map[string]int{}
@@ -850,10 +881,11 @@ func (e *MovieGoEngine) getMovieStreams(ctx context.Context, imdbID, title strin
 		rawBy["torrentio"] = len(tioStreams)
 		for _, s := range tioStreams {
 			streams = append(streams, prowlarr.Stream{
-				Name:     s.Name,
-				Title:    s.Title,
-				InfoHash: s.InfoHash,
-				SizeGB:   float64(s.Size) / (1024 * 1024 * 1024),
+				Name:       s.Name,
+				Title:      s.Title,
+				InfoHash:   s.InfoHash,
+				SizeIsFile: true,
+				SizeGB:     float64(s.Size) / (1024 * 1024 * 1024),
 			})
 		}
 	}
@@ -863,9 +895,15 @@ func (e *MovieGoEngine) getMovieStreams(ctx context.Context, imdbID, title strin
 	}
 
 	streams = dedupStreamsByHash(streams)
-	return e.filterMovieStreams(streams), streamSearch{
-		HadRaw:   len(streams) > 0,
-		Raw:      len(streams),
+	rawCount := len(streams)
+	streams = filterIdentity(e.protection, streams, want, e.logger)
+	candidates := e.filterMovieStreams(streams)
+	for i := range candidates {
+		candidates[i].Identity = want
+	}
+	return candidates, streamSearch{
+		HadRaw:   rawCount > 0,
+		Raw:      rawCount,
 		RawBy:    rawBy,
 		Complete: prowlarrOK && torrentioOK,
 	}, nil
@@ -934,6 +972,9 @@ func (e *MovieGoEngine) filterMovieStreams(streams []prowlarr.Stream) []MovieStr
 
 	// QualityScore decides; 4K only breaks ties, so custom weights stay in control.
 	sort.SliceStable(passed, func(i, j int) bool {
+		if a, b := e.protection.AudioRank(passed[i].Title), e.protection.AudioRank(passed[j].Title); a != b {
+			return a > b
+		}
 		if passed[i].QualityScore != passed[j].QualityScore {
 			return passed[i].QualityScore > passed[j].QualityScore
 		}
@@ -973,8 +1014,12 @@ func (e *MovieGoEngine) classifyMovieStream(s prowlarr.Stream) (*MovieStream, st
 
 	sizeGB := s.SizeGB
 
-	// 4K: accept unknown size with penalty; 1080p: reject unknown
-	if is4K {
+	// An explicit size profile replaces the legacy resolution gates.
+	if e.protection.MovieSize != nil {
+		if !e.protection.MovieSize.Allows(sizeGB, false) {
+			return nil, "movie_size_oob"
+		}
+	} else if is4K {
 		if sizeGB != 0 && (sizeGB < float64(e.weights.Min4KGB) || sizeGB > float64(e.weights.Max4KGB)) {
 			return nil, "4k_size_oob"
 		}
@@ -1064,6 +1109,12 @@ func (e *MovieGoEngine) filterVideoFiles(files []FileStat, is4K bool) []FileStat
 	for _, f := range files {
 		ext := strings.ToLower(filepath.Ext(f.Path))
 		if ext != ".mkv" && ext != ".mp4" && ext != ".avi" && ext != ".mov" && ext != ".m4v" {
+			continue
+		}
+		if e.protection.MovieSize != nil {
+			if e.protection.MovieSize.Allows(float64(f.Length)/(1<<30), true) {
+				valid = append(valid, f)
+			}
 			continue
 		}
 		minSize := int64(e.weights.Min4KGB) * 1024 * 1024 * 1024

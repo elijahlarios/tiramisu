@@ -694,6 +694,7 @@ func Run(version string) {
 				ProwlarrCfg:     gc().Prowlarr,
 				Language:        gc().Language,
 				QualityScoring:  gc().QualityScoringConfig,
+				Protection:      gc().MediaProtection,
 				InvalidatePath:  invalidateSyncRemovedPath,
 				DB:              stateDB,
 				AudioRegistry:   audioOwnershipRegistry(),
@@ -719,6 +720,7 @@ func Run(version string) {
 				ProwlarrCfg:     gc().Prowlarr,
 				Language:        gc().Language,
 				QualityScoring:  gc().QualityScoringConfig,
+				Protection:      gc().MediaProtection,
 				DB:              stateDB,
 				AudioRegistry:   audioOwnershipRegistry(),
 				Release:         releaseTorrent,
@@ -751,6 +753,7 @@ func Run(version string) {
 				LogsDir:         logsDir,
 				ProwlarrCfg:     gc().Prowlarr,
 				QualityScoring:  gc().QualityScoringConfig,
+				Protection:      gc().MediaProtection,
 				Language:        gc().Language,
 			}),
 		}
@@ -782,6 +785,8 @@ func Run(version string) {
 			registry = stateDB
 		}
 		libMgr := library.New(library.Config{
+			Protection: gc().MediaProtection,
+			TMDBAPIKey: gc().TMDBAPIKey,
 			MoviesDir:  filepath.Join(gc().PhysicalSourcePath, "movies"),
 			TVDir:      filepath.Join(gc().PhysicalSourcePath, "tv"),
 			GoStormURL: gc().GoStormBaseURL,

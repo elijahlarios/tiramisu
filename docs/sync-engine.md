@@ -53,6 +53,10 @@ rather than guessed away. Every episode removed this way is also recorded as a
 hole, so a show the discovery feed no longer returns can still be repaired later
 (see [Episode gaps](api.md#episode-gaps-v1971) in the Library API).
 
+The optional [`media_protection.queue`](media-protection.md#queue-maintenance-without-new-deletion-defaults)
+block can audit or disable this reaper, or allow replacement while keeping
+unreplaced stubs. Omitting it preserves the behavior above.
+
 ### Watchlist Sync
 
 ```bash

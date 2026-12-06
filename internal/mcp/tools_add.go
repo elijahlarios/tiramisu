@@ -70,6 +70,7 @@ func (s *server) addRelease(ctx context.Context, _ *sdk.CallToolRequest, in AddI
 			req.Type, req.Title, req.Year, req.IMDB = "movie", sj.Title, sj.Year, sj.IMDB
 		} else {
 			req.Type, req.Title, req.FirstAirDate = "tv", sj.Result.ShowName, sj.Result.FirstAirDate
+			req.IMDB = sj.IMDB
 			req.Season, req.Episode, req.QualityScore = c.Season, c.Episode, c.QualityScore
 			show, known, release := sj.Result.ShowName, sj.Result.KnownTitles, c.ReleaseTitle
 			matcher = func(context.Context) (func([]string) error, error) {

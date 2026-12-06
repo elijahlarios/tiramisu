@@ -9,6 +9,7 @@ import (
 	"tiramisu/internal/config"
 	"tiramisu/internal/library"
 	"tiramisu/internal/metadb"
+	"tiramisu/internal/protection"
 	"tiramisu/internal/prowlarr"
 )
 
@@ -22,6 +23,7 @@ type MoviesSyncer struct {
 type MoviesSyncerConfig struct {
 	GoStormURL      string
 	Torrents        Backend // the engine (stub URLs still use GoStormURL)
+	Protection      protection.Config
 	TMDBAPIKey      string
 	TorrentioURL    string
 	PlexURL         string
@@ -68,6 +70,7 @@ func NewMoviesSyncer(cfg MoviesSyncerConfig) *MoviesSyncer {
 		GoStormURL:      cfg.GoStormURL,
 		Torrents:        cfg.Torrents,
 		TMDBAPIKey:      cfg.TMDBAPIKey,
+		Protection:      cfg.Protection,
 		TorrentioURL:    cfg.TorrentioURL,
 		PlexURL:         cfg.PlexURL,
 		PlexToken:       cfg.PlexToken,

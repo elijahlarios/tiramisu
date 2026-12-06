@@ -66,6 +66,9 @@ func applyDocument(doc []byte) (Config, error) {
 		return cfg, err
 	}
 	applyLegacyURL(&cfg, doc)
+	if err := cfg.MediaProtection.Validate(); err != nil {
+		return cfg, fmt.Errorf("media_protection: %w", err)
+	}
 	return cfg, nil
 }
 

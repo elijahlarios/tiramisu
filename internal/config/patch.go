@@ -45,6 +45,9 @@ func (c *Config) Patch(body []byte) (Config, error) {
 	if err := json.Unmarshal(body, &next); err != nil {
 		return Config{}, err
 	}
+	if err := next.MediaProtection.Validate(); err != nil {
+		return Config{}, fmt.Errorf("media_protection: %w", err)
+	}
 	next.KeepSecrets(c)
 	return next, nil
 }

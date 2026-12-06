@@ -17,7 +17,9 @@ import (
 	"sync/atomic"
 	"time"
 
+	"tiramisu/internal/catalog/tmdb"
 	"tiramisu/internal/metadb"
+	"tiramisu/internal/protection"
 )
 
 const (
@@ -39,6 +41,8 @@ type EpisodeRegistry interface {
 
 // Config wires the manager to the on-disk layout and the engine.
 type Config struct {
+	Protection protection.Config
+	TMDBAPIKey string
 	MoviesDir  string
 	TVDir      string
 	GoStormURL string
@@ -146,6 +150,8 @@ func errf(status int, format string, args ...interface{}) *Error {
 // AddRequest describes one title to file into the library. Either Hash or Magnet is
 // required; everything else shapes the filename and the stub.
 type AddRequest struct {
+	protectionIdentity protection.Identity
+
 	Type         string `json:"type"` // "movie" (default) or "tv"
 	Hash         string `json:"hash"`
 	Magnet       string `json:"magnet"`
@@ -340,6 +346,10 @@ func (m *Manager) Add(ctx context.Context, req AddRequest) (*AddResponse, error)
 		return nil, err
 	}
 
+	if err := m.prepareProtection(ctx, kind, &req); err != nil {
+		return nil, errf(http.StatusUnprocessableEntity, "release protection: %v", err)
+	}
+
 	// Two clients asking for the same release at once would otherwise both pay the
 	// metadata wait and write two stubs; the second one waits here and finds the
 	// title already present.
@@ -422,6 +432,10 @@ func (m *Manager) Add(ctx context.Context, req AddRequest) (*AddResponse, error)
 		return nil, errf(http.StatusGatewayTimeout, "no metadata after %ds: %v", wait, err)
 	}
 
+	if err := CheckTorrentFiles(m.cfg.Protection, info, kind == "tv" && req.Episode == 0); err != nil {
+		dropped[hash] = true
+		return nil, errf(http.StatusUnprocessableEntity, "release protection: %v", err)
+	}
 	if req.AcceptFiles != nil {
 		paths := make([]string, 0, len(info.FileStats))
 		for _, f := range info.FileStats {
@@ -543,6 +557,9 @@ func (m *Manager) addMovie(req AddRequest, hash, magnet string, info *TorrentSta
 		return nil, err
 	}
 
+	if err := CheckVideoFile(m.cfg.Protection, *file, req.protectionIdentity); err != nil {
+		return nil, errf(http.StatusUnprocessableEntity, "release protection: %v", err)
+	}
 	is4K := reIs4K.MatchString(req.ReleaseTitle)
 	if req.Is4K != nil {
 		is4K = *req.Is4K
@@ -622,6 +639,18 @@ func (m *Manager) addEpisodes(ctx context.Context, req AddRequest, hash, magnet 
 		}
 	}
 
+	var episodeIDs [][2]int
+	for _, w := range wanted {
+		want := req.protectionIdentity
+		want.TV, want.Season, want.Episode = true, w.season, w.episode
+		if err := CheckVideoFile(m.cfg.Protection, w.file, want); err != nil {
+			return nil, errf(http.StatusUnprocessableEntity, "release protection: %v", err)
+		}
+		episodeIDs = append(episodeIDs, [2]int{w.season, w.episode})
+	}
+	if err := CheckEpisodeAvailability(ctx, m.cfg.Protection, tmdb.NewClient(m.cfg.TMDBAPIKey), req.IMDB, episodeIDs); err != nil {
+		return nil, errf(http.StatusUnprocessableEntity, "release protection: %v", err)
+	}
 	// One episode, one stub: a pack carrying a proper next to the original would
 	// otherwise write the same path twice, and a rollback could only half-undo it.
 	best := map[[2]int]episodeFile{}

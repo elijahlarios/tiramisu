@@ -26,10 +26,11 @@ type deadPack struct {
 // that every quality comparison now treats them as absent (see isDeadEpisode), so a
 // replacement of equal quality is no longer refused.
 func (e *TVGoEngine) flagDeadPacks() []deadPack {
-	if e.db == nil {
+	if e.db == nil || e.protection.Queue.Off() {
 		return nil
 	}
-	hashes, err := e.db.MetadataFailuresOver(deadReleaseFailures, deadReleaseSpan)
+	failures, span := e.protection.Queue.Thresholds()
+	hashes, err := e.db.MetadataFailuresOver(failures, span)
 	if err != nil {
 		e.logger.Printf("[TVSync] WARNING: could not read metadata failures: %v", err)
 		return nil
@@ -51,6 +52,10 @@ func (e *TVGoEngine) flagDeadPacks() []deadPack {
 		if len(episodes) == 0 {
 			// A movie, or a pack already replaced: its row would otherwise be re-read
 			// on every run for good. The movie engine keeps its own counters.
+			continue
+		}
+		if e.protection.Queue.Audit() {
+			e.logger.Printf("[Protection] audit: dead pack %s (%d episodes); kept", hash, len(episodes))
 			continue
 		}
 		// Excluded from this run's candidates right away, not only in the reaper pass:
@@ -137,6 +142,9 @@ func (e *TVGoEngine) reapDeadPacks(ctx context.Context, packs []deadPack) {
 // says nothing about the release, and a pack is up to twenty episodes: the cost of
 // being wrong is a whole season, so an inconclusive run keeps everything.
 func (e *TVGoEngine) dropReplacedPack(ctx context.Context, pack deadPack, searched map[int]seasonSearch) {
+	if e.protection.Queue.KeepUnreplaced() {
+		return
+	}
 	if len(pack.Seasons) == 0 {
 		// Nothing to check means nothing was established: without a season the gate
 		// below would be vacuously true and the pack would go on a default-window search.
